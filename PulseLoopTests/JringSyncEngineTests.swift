@@ -26,6 +26,12 @@ final class JringSyncEngineTests: XCTestCase {
         var doneCount: Int {
             emitted.filter { if case .historySyncFinished = $0 { return true } else { return false } }.count
         }
+        func count(stage: String) -> Int {
+            emitted.filter {
+                if case let .historySyncProgress(value) = $0 { return value == stage }
+                return false
+            }.count
+        }
     }
 
     private static let lastSyncKey = "jring.lastHistorySyncFinishedAt.test-ring"
@@ -178,7 +184,8 @@ final class JringSyncEngineTests: XCTestCase {
         engine.runStartup()
         try await Task.sleep(nanoseconds: 500_000_000)
         XCTAssertEqual(writer.historyRequests, [[0x10, 0], [0x16, 0]])
-        XCTAssertEqual(writer.doneCount, 1)
+        XCTAssertEqual(writer.doneCount, 0)
+        XCTAssertEqual(writer.count(stage: "partial"), 1)
         XCTAssertEqual(defaults.object(forKey: Self.lastSyncKey) as? Date, lastSync)
     }
 
@@ -217,7 +224,8 @@ final class JringSyncEngineTests: XCTestCase {
         expected.append([0x16, 0])   // the post-workout backfill
         XCTAssertEqual(writer.historyRequests, expected)
         XCTAssertFalse(writer.opcodes.contains(0x0e))
-        XCTAssertEqual(writer.doneCount, 2)
+        XCTAssertEqual(writer.doneCount, 1)
+        XCTAssertEqual(writer.count(stage: "jring vitals done"), 1)
     }
 
     /// Post-workout backfill stays today-only `16 00`; its end reports "done" but is not a full sync.
@@ -227,8 +235,28 @@ final class JringSyncEngineTests: XCTestCase {
         engine.syncVitalsHistory()
         XCTAssertEqual(writer.historyRequests, [[0x16, 0]])
         engine.handle(.jringHistoryFrame(.measurementEnd))
-        XCTAssertEqual(writer.doneCount, 1)
+        XCTAssertEqual(writer.doneCount, 0)
+        XCTAssertEqual(writer.count(stage: "jring vitals done"), 1)
         XCTAssertEqual(defaults.object(forKey: Self.lastSyncKey) as? Date, lastSync)
+    }
+
+    func testPeriodicSyncRequestsHistoryWithoutSetupWrites() {
+        let (engine, writer) = makeEngine(lastSync: daysAgo(1))
+        engine.syncHistory()
+        engine.syncHistory()
+        XCTAssertEqual(writer.historyRequests, [[0x10, 1]])
+        XCTAssertEqual(writer.opcodes, [0x10])
+    }
+
+    func testMeasurementRefusalDoesNotAdvanceCheckpoint() {
+        let last = daysAgo(0)
+        let (engine, writer) = makeEngine(lastSync: last)
+        engine.runStartup()
+        engine.handle(.jringHistoryFrame(.activityFailed))
+        engine.handle(.jringHistoryFrame(.measurementFailed))
+        XCTAssertEqual(writer.count(stage: "partial"), 1)
+        XCTAssertEqual(writer.doneCount, 0)
+        XCTAssertEqual(defaults.object(forKey: Self.lastSyncKey) as? Date, last)
     }
 
     /// During a full pass the backfill would interleave a second `16`; the pass covers today anyway.

@@ -360,7 +360,7 @@ final class RingSyncCoordinator {
         // Colmi's battery re-request is part of its `runStartup` handshake. No-op when the GATT
         // characteristic is absent.
         client.readBattery()
-        if client.activeDeviceType != .rwfit { lastSyncAt = Date() }
+        if client.activeDeviceType != .rwfit && client.activeDeviceType != .jring { lastSyncAt = Date() }
         // Show the progress bar immediately; the engine's own `.syncProgress` stages refine the
         // label and the `"done"` stage (or the stall timeout) clears it.
         updateSync(stage: "Syncing…")
@@ -815,7 +815,7 @@ final class RingSyncCoordinator {
                 if flagged { measureNotWorn = true }
             }
         case .deviceStateChanged(.connected, _):
-            if client.activeDeviceType != .rwfit { lastSyncAt = Date() }
+            if client.activeDeviceType != .rwfit && client.activeDeviceType != .jring { lastSyncAt = Date() }
             // Ring came back mid-workout: the new connection's engine doesn't know a stream was
             // running, so re-issue the live HR command.
             restartWorkoutHeartRateIfActive()
@@ -823,6 +823,7 @@ final class RingSyncCoordinator {
         case let .deviceStateChanged(state, _):
             // Any non-connected transition (disconnect / failure) ends an in-flight sync.
             if state != .connected {
+                if isSyncing { syncError = "Connection interrupted during sync." }
                 endSync()
                 stopPeriodicSync()
             }
@@ -898,8 +899,22 @@ final class RingSyncCoordinator {
     /// `syncHistory()` is a no-op on jring/Colmi) keeps the label honest for the families whose history
     /// only comes down with the connect handshake.
     private func updateSync(stage: String) {
-        if client.activeDeviceType != .rwfit { lastSyncAt = Date() }
-        guard stage != "done" else { endSync(); return }
+        if stage == "partial" {
+            syncError = "History incomplete — retry Sync now."
+            endSync()
+            return
+        }
+        if stage == "jring vitals done" {
+            endSync()
+            return
+        }
+        if stage == "done" {
+            lastSyncAt = Date()
+            syncError = nil
+            endSync()
+            return
+        }
+        if client.activeDeviceType != .rwfit && client.activeDeviceType != .jring { lastSyncAt = Date() }
         syncStage = stage
         // Transition-guarded: Observation notifies on every set (no equality check), so an
         // unconditional write here would put the per-packet churn back into every observer.
@@ -923,7 +938,7 @@ final class RingSyncCoordinator {
     /// longer running. Cancellation-safe: a cancelled caller (e.g. a BGTask expiring mid-wait) resumes
     /// promptly instead of leaking a suspended continuation.
     func awaitSyncCompletion(timeout: TimeInterval) async -> Bool {
-        guard isSyncing else { return true }
+        guard isSyncing else { return syncError == nil }
         let id = UUID()
         let timer = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
@@ -943,7 +958,7 @@ final class RingSyncCoordinator {
             Task { @MainActor [weak self] in self?.cancelSyncWaiter(id) }
         }
         timer.cancel()
-        return !isSyncing
+        return !isSyncing && syncError == nil
     }
 
     /// Resume (and remove) the waiter for `id`, if it's currently registered. A no-op otherwise (the
@@ -971,6 +986,7 @@ final class RingSyncCoordinator {
             let seconds = self?.syncStallTimeout ?? 20
             try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
             guard let self, !Task.isCancelled else { return }
+            self.syncError = "Sync timed out. Try again."
             self.endSync()
         }
     }

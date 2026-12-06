@@ -310,7 +310,7 @@ final class EventPersistenceSubscriber {
             device.bleAddressHint = address ?? device.bleAddressHint
             if state == .connected {
                 device.lastConnectedAt = Date()
-                if device.deviceType != .rwfit { device.lastSyncAt = Date() }
+                if device.deviceType != .rwfit && device.deviceType != .jring { device.lastSyncAt = Date() }
             }
             context.insert(device)
         case let .deviceIdentified(deviceType, wearableModelID, advertisedName, capabilities):
@@ -447,9 +447,14 @@ final class EventPersistenceSubscriber {
         case let .syncProgress(stage):
             // Stamp the *completion* of a full history sync so the coach freshness gate can tell a
             // finished sync from a bare CONNECT (`lastSyncAt`, re-stamped every connect).
+            if stage == "partial" || stage == "jring vitals done" {
+                seenHistoryKeys.removeAll(keepingCapacity: true)
+                DailyCalorieEstimator.flushDirty(context: context)
+            }
             if stage == "done" {
                 if let device = DeviceRepository.current(context: context), device.deviceType != .rwfit {
                     device.lastFullSyncAt = Date()
+                    if device.deviceType == .jring { device.lastSyncAt = device.lastFullSyncAt }
                 }
                 // The rows are committed by now; the next sync re-checks against the database.
                 seenHistoryKeys.removeAll(keepingCapacity: true)

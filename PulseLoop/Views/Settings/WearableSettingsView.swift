@@ -43,8 +43,23 @@ struct WearableSettingsView: View {
                         FormValueRow(title: "Device") { Text(wearableDisplayName).foregroundStyle(PulseColors.textMuted) }
                         FormValueRow(title: "Battery") { Text(batteryPercent.map { "\($0)%" } ?? "--").foregroundStyle(PulseColors.textMuted) }
                         FormValueRow(title: "Last synced") { Text(lastSyncedLabel).foregroundStyle(PulseColors.textMuted) }
+                        if let date = devices.first?.lastFullSyncAt {
+                            FormValueRow(title: "Last full history") {
+                                Text(date, style: .relative).foregroundStyle(PulseColors.textMuted)
+                            }
+                        }
+                        if let stage = coordinator.syncStage {
+                            Text(stage).font(.footnote).padding(.horizontal, 16)
+                        }
+                        if let error = coordinator.syncError {
+                            Text(error).font(.footnote).foregroundStyle(PulseColors.warning).padding(.horizontal, 16)
+                        }
                     }
                     BatteryHistorySection()
+                    if ble.activeDeviceType == .jring {
+                        RingLabCoverageSection(device: devices.first)
+                        RingLabGestureSection()
+                    }
                     SecondaryButton(title: "Sync now", systemImage: "clock.arrow.circlepath") { coordinator.syncNow() }
                     SecondaryButton(title: "Find ring", systemImage: "bell.fill") { coordinator.findRing() }
                     SecondaryButton(title: "Disconnect", systemImage: "xmark.circle") { ble.disconnect() }
@@ -52,6 +67,9 @@ struct WearableSettingsView: View {
                 } else {
                     SettingsGroup(header: "No ring connected") {
                         FormValueRow(title: "Status") { Text(ble.state.rawValue.capitalized).foregroundStyle(PulseColors.textMuted) }
+                        if let reason = ble.lastDisconnectReason {
+                            Text(reason).font(.footnote).foregroundStyle(PulseColors.textMuted).padding(.horizontal, 16)
+                        }
                     }
                     PrimaryButton(title: "Add a ring", systemImage: "plus.circle") {
                         path.append(AppRoute.pairing)

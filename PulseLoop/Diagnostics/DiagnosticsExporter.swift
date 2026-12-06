@@ -11,14 +11,17 @@ import UIKit
 @MainActor
 enum DiagnosticsExporter {
     /// Serialize a diagnostics report to pretty-printed JSON.
-    static func exportJSON(context: ModelContext, maxLogs: Int = 500) -> String {
+    static func exportJSON(context: ModelContext, maxLogs: Int = 2_000) -> String {
         var root: [String: Any] = [:]
         root["generatedAt"] = ISO8601DateFormatter().string(from: Date())
+        root["schemaVersion"] = 2
+        root["timeZone"] = TimeZone.current.identifier
+        root["utcOffsetSeconds"] = TimeZone.current.secondsFromGMT()
         root["app"] = appInfo()
         root["device"] = deviceInfo(context: context)
         root["logs"] = recentLogs(context: context, limit: maxLogs)
         if RawPacketCapture.isEnabled {
-            root["rawPackets"] = recentPackets(context: context, limit: 200)
+            root["rawPackets"] = recentPackets(context: context, limit: 2_200)
         }
 
         guard let data = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys]),
@@ -32,7 +35,7 @@ enum DiagnosticsExporter {
     static func exportFile(context: ModelContext) -> URL? {
         let json = exportJSON(context: context)
         let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("pulseloop-diagnostics-\(stamp).json")
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ringlab-diagnostics-\(stamp).json")
         do {
             try json.data(using: .utf8)?.write(to: url)
             return url
@@ -62,6 +65,12 @@ enum DiagnosticsExporter {
             info["capabilities"] = device.capabilities.csv
             info["firmware"] = device.firmwareVersion ?? "?"
             info["lastSyncAt"] = device.lastSyncAt.map { ISO8601DateFormatter().string(from: $0) } ?? ""
+            info["lastFullSyncAt"] = device.lastFullSyncAt.map { ISO8601DateFormatter().string(from: $0) } ?? ""
+            info["batteryPercent"] = device.batteryPercent
+            if let config = try? context.fetch(FetchDescriptor<DeviceMeasurementConfig>()).first {
+                info["heartRateEnabled"] = config.hrEnabled
+                info["heartRateIntervalMinutes"] = config.hrIntervalMinutes
+            }
         }
         return info
     }

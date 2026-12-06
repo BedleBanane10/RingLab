@@ -182,7 +182,11 @@ final class JringSyncEngine: RingSyncEngine {
         switch (run.phase, frame) {
         case (.activity, .activity):
             armStepTimer(seconds: activityQuietSeconds, timedOut: false)
-        case (.activity, .activityFailed), (.measurement, .measurementEnd), (.measurement, .measurementFailed):
+        case (.activity, .activityFailed), (.measurement, .measurementEnd):
+            // The vendor uses 0x90 as an empty activity-day terminal.
+            advanceHistory()
+        case (.measurement, .measurementFailed):
+            history?.incomplete = true
             advanceHistory()
         case let (.measurement, .measurementHeader(segments)):
             history?.segments = segments
@@ -231,7 +235,13 @@ final class JringSyncEngine: RingSyncEngine {
         if !run.vitalsOnly, !run.incomplete, let key = lastSyncKey {
             defaults.set(run.startedAt, forKey: key)
         }
-        writer?.emit(.historySyncFinished)
+        if run.incomplete {
+            writer?.emit(.historySyncProgress(stage: "partial"))
+        } else if run.vitalsOnly {
+            writer?.emit(.historySyncProgress(stage: "jring vitals done"))
+        } else {
+            writer?.emit(.historySyncFinished)
+        }
     }
 
     /// One timer per step: the quiet window that ends a `10 dd`, or the watchdog for a silent step.
@@ -407,6 +417,11 @@ final class JringSyncEngine: RingSyncEngine {
     /// so readings taken while the phone was away land in the just-finished session. Its end reports
     /// "done" (the coordinator waits on it) but is not a full sync. Skipped while a full loop runs —
     /// that loop reads today's heart rate anyway, and a second `16` would interleave with it.
+    /// Periodic catch-up: re-read the ring's retained history without replaying the setup commands.
+    func syncHistory() {
+        startFullHistory()
+    }
+
     func syncVitalsHistory() {
         guard history == nil else { return }
         history = HistoryRun(startedAt: now(), vitalsOnly: true, day: 0, phase: .measurement)

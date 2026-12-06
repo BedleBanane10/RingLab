@@ -105,6 +105,22 @@ final class RingBLEClient: NSObject {
     private(set) var batteryPercent: Int?
     private(set) var isBluetoothReady = false
     private(set) var lastError: String?
+    private(set) var lastDisconnectReason: String?
+    private(set) var ringLabGestureMode: RingLabGestureMode = .off
+    private(set) var ringLabShakeCount = 0
+
+    /// Explicit, reversible experiment. Never sends firmware or reset commands.
+    func setRingLabGestureMode(_ mode: RingLabGestureMode) {
+        guard state == .connected, activeDeviceType == .jring else { return }
+        for frame in RingLabGestureProtocol.commands(from: ringLabGestureMode, to: mode) {
+            enqueue(frame)
+        }
+        ringLabGestureMode = mode
+    }
+
+    func resetRingLabShakeCount() {
+        ringLabShakeCount = 0
+    }
 
     /// The wearable family of the active connection (nil until a driver is selected).
     private(set) var activeDeviceType: RingDeviceType?
@@ -881,6 +897,8 @@ extension RingBLEClient: CBCentralManagerDelegate {
         MainActor.assumeIsolated {
             guard self.peripheral?.identifier == peripheral.identifier else { return }
             stopReliabilityTimers()
+            lastDisconnectReason = error?.localizedDescription ?? "Link closed"
+            ringLabGestureMode = .off
             lastActivityAt = nil
             writeChar = nil
             commandChar = nil
@@ -1020,7 +1038,8 @@ extension RingBLEClient: CBPeripheralDelegate {
         error: Error?
     ) {
         MainActor.assumeIsolated {
-            guard let value = characteristic.value else { return }
+            guard self.peripheral?.identifier == peripheral.identifier,
+                  error == nil, let value = characteristic.value else { return }
             noteActivity()
             if characteristic.uuid == activeDriver?.batteryCharUUID {
                 if let first = value.first {
@@ -1038,6 +1057,10 @@ extension RingBLEClient: CBPeripheralDelegate {
                 return
             }
             guard let driver = activeDriver, driver.notifyUUIDs.contains(characteristic.uuid) else { return }
+            if activeDeviceType == .jring, ringLabGestureMode == .camera,
+               RingLabGestureProtocol.isShake(value) {
+                ringLabShakeCount += 1
+            }
             // Capture before decoding: fragmented, malformed and multi-frame notifications each
             // occupy exactly one trace row. Decoded consumers use their own event channel.
             RingNotificationDelivery.receive(value,
