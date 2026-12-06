@@ -1,0 +1,61 @@
+name: RingLab preview IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'PulseLoop/**'
+      - 'PulseLoop.xcodeproj/**'
+      - 'PulseLoopLiveActivity/**'
+      - 'PulseLoopWidgets/**'
+      - '**/*.entitlements'
+      - '.github/workflows/ringlab-preview.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ringlab-preview-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ipa:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+      - uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90
+        with:
+          xcode-version: '26.3'
+      - name: Archive unsigned arm64 app
+        run: |
+          set -euo pipefail
+          xcodebuild archive -project PulseLoop.xcodeproj -scheme PulseLoop \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -archivePath build/RingLab.xcarchive CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO ONLY_ACTIVE_ARCH=NO
+      - name: Package lightweight IPA for SideStore / LiveContainer
+        run: |
+          set -euo pipefail
+          src="build/RingLab.xcarchive/Products/Applications/PulseLoop.app"
+          test -d "$src"
+          mkdir -p build/Payload
+          cp -R "$src" build/Payload/RingLab.app
+          app="build/Payload/RingLab.app"
+          # Avoid extensions that need paid provisioning or cannot load in LiveContainer.
+          rm -rf "$app/PlugIns"
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier io.ringlab.ios' "$app/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleDisplayName RingLab' "$app/Info.plist" || \
+            /usr/libexec/PlistBuddy -c 'Add :CFBundleDisplayName string RingLab' "$app/Info.plist"
+          cp LICENSE "$app/RingLab-Upstream-LICENSE.txt"
+          printf '%s\n' 'RingLab is a modified fork of PulseLoop by saksham2001 and contributors (CC BY 4.0).' 'https://github.com/saksham2001/PulseLoopiOS' 'https://creativecommons.org/licenses/by/4.0/' > "$app/RingLab-Attribution.txt"
+          (cd build && zip -qry RingLab-preview.ipa Payload)
+          unzip -tq build/RingLab-preview.ipa
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4
+        with:
+          name: RingLab-preview
+          path: build/RingLab-preview.ipa
+          if-no-files-found: error
+          retention-days: 14
