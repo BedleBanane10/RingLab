@@ -16,6 +16,10 @@ final class JringCoordinator: WearableCoordinator {
 
     static func matches(name: String?, advertisement: AdvertisementInfo) -> Bool {
         if let name, name == advertisedName { return true }
+        // Anko JRing units advertise a rebranded name; the driver still requires its GATT service.
+        if let name, name.range(of: "(?i)^Anko[0-9]{8}$", options: .regularExpression) != nil {
+            return true
+        }
         if advertisement.serviceUUIDs.contains(serviceCBUUID) { return true }
         if let mfg = advertisement.manufacturerData, mfg.hexString.contains(manufacturerHexNeedle) {
             return true
