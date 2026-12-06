@@ -154,6 +154,13 @@ extension WearableModel {
         advertisedNamePatterns: ["^SMART_RING$"], imageName: "jring"
     )
 
+    // Anko V114 ships with the JRing app. Per-firmware sensor support remains unverified.
+    static let ankoV114 = WearableModel(
+        id: "anko-v114", displayName: "Anko Smart Ring (V114)", brand: "Anko", family: .jring,
+        tint: PulseColors.accent, blurb: "JRing protocol · experimental device validation",
+        advertisedNamePatterns: ["(?i)^Anko[0-9]{8}$"]
+    )
+
     // Colmi line — all share the Colmi protocol/driver (family .colmiR02).
     static let colmiR02 = colmiFamily("colmi-r02", "Colmi R02", brand: "Colmi", pattern: "^R02_.*")
     static let colmiR03 = colmiFamily("colmi-r03", "Colmi R03", brand: "Colmi", pattern: "^R03_.*")
@@ -394,7 +401,7 @@ extension WearableModel {
     /// Every supported model. The pairing screen groups these by `brand` and sorts each tab
     /// alphabetically, so this array's order is not user-visible.
     static let catalog: [WearableModel] = [
-        jring,
+        jring, ankoV114,
         colmiR02, colmiR03, colmiR06, colmiR07, colmiR08, colmiR09, colmiR10, colmiR11, colmiR12, colmiRing2Pro,
         colmiR99,
         yawellR05, yawellR10, yawellR11, h59,
