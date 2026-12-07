@@ -1,4 +1,4 @@
-name: RingLab preview IPA
+name: RingLab IPA
 
 on:
   workflow_dispatch:
@@ -50,12 +50,39 @@ jobs:
             /usr/libexec/PlistBuddy -c 'Add :CFBundleDisplayName string RingLab' "$app/Info.plist"
           cp LICENSE "$app/RingLab-Upstream-LICENSE.txt"
           printf '%s\n' 'RingLab is a modified fork of PulseLoop by saksham2001 and contributors (CC BY 4.0).' 'https://github.com/saksham2001/PulseLoopiOS' 'https://creativecommons.org/licenses/by/4.0/' > "$app/RingLab-Attribution.txt"
-          (cd build && zip -qry RingLab-preview.ipa Payload)
-          unzip -tq build/RingLab-preview.ipa
+          (cd build && zip -qry RingLab.ipa Payload)
+          unzip -tq build/RingLab.ipa
       - name: Upload unsigned IPA
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4
         with:
           name: RingLab-preview
-          path: build/RingLab-preview.ipa
+          path: build/RingLab.ipa
           if-no-files-found: error
           retention-days: 14
+
+  release:
+    name: Publish direct IPA download
+    needs: ipa
+    if: github.ref == 'refs/heads/main' && github.repository == 'BedleBanane10/RingLab'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built IPA
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: RingLab-preview
+          path: build
+      - name: Publish immutable preview release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -s build/RingLab.ipa
+          tag="ringlab-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" build/RingLab.ipa \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "RingLab Preview – Build ${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}" \
+            --notes "Unsigned iOS preview for SideStore / LiveContainer. Source commit: $GITHUB_SHA. Device testing may still be pending. Install using your existing sideloading setup." \
+            --latest
+          printf '### Direct IPA download\n[RingLab.ipa](https://github.com/%s/releases/latest/download/RingLab.ipa)\n' "$GITHUB_REPOSITORY" >> "$GITHUB_STEP_SUMMARY"
