@@ -900,6 +900,9 @@ final class RingSyncCoordinator {
     /// only comes down with the connect handshake.
     private func updateSync(stage: String) {
         if stage == "partial" {
+            // Do not immediately launch another seven-day transfer from an incoming data event.
+            // Manual sync remains available; the normal periodic interval is the retry floor.
+            if client.activeDeviceType == .jring { lastResyncKickAt = Date() }
             syncError = "History incomplete — retry Sync now."
             endSync()
             return
@@ -1063,7 +1066,7 @@ private extension RingSyncCoordinator {
     /// live HR — a history dump would compete with the stream for the link, and `syncWorkoutVitals()`
     /// already covers that window at finish. `YCBTHistoryTransfer.start` and `ColmiSyncEngine`'s stage
     /// guard refuse a re-entrant transfer anyway, so this is the polite half of a belt-and-braces pair.
-    /// jring keeps the no-op `syncHistory()`: it streams samples continuously instead of paging history.
+    /// JRing also uses its retained, per-day history via syncHistory().
     ///
     /// Armed from `.deviceStateChanged(.connected,)`, which is re-published on every `02 00` reply and not
     /// just on the first connect — hence the idempotence guard.
@@ -1090,7 +1093,8 @@ private extension RingSyncCoordinator {
     func resyncHistoryIfStale(now: Date = Date()) {
         guard isConnected, !isSyncing, !workoutHRActive else { return }
         // A kicked sync takes a moment before `isSyncing` reflects it; don't re-enter meanwhile.
-        if let last = lastResyncKickAt, now.timeIntervalSince(last) < 60 { return }
+        let retryFloor: TimeInterval = client.activeDeviceType == .jring ? periodicSyncInterval : 60
+        if let last = lastResyncKickAt, now.timeIntervalSince(last) < retryFloor { return }
         let lastFullSync = DeviceRepository.current(context: context)?.lastFullSyncAt ?? .distantPast
         guard now.timeIntervalSince(lastFullSync) > periodicSyncInterval else { return }
         lastResyncKickAt = now

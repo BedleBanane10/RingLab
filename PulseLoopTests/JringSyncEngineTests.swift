@@ -153,6 +153,50 @@ final class JringSyncEngineTests: XCTestCase {
         XCTAssertEqual(writer.historyRequests.count, 3)
     }
 
+    func testMissingSegmentCannotCertifyCompleteHistory() {
+        let last = daysAgo(0)
+        let (engine, writer) = makeEngine(lastSync: last)
+        engine.runStartup()
+        engine.handle(.jringHistoryFrame(.activityFailed))
+        engine.handle(.jringHistoryFrame(.measurementHeader(segments: 3)))
+        for index in [1, 3] {
+            engine.handle(.jringHistoryFrame(.measurementSegment(index: index, blocks: 1)))
+            engine.handle(.jringHistoryFrame(.measurementBlock(index: 0)))
+        }
+        XCTAssertEqual(writer.doneCount, 0)
+        XCTAssertEqual(writer.count(stage: "partial"), 1)
+        XCTAssertEqual(defaults.object(forKey: Self.lastSyncKey) as? Date, last)
+    }
+
+    func testWrappedSegmentIndexCanCompleteWithoutDataLoss() {
+        let (engine, writer) = makeEngine(lastSync: daysAgo(0))
+        engine.runStartup()
+        engine.handle(.jringHistoryFrame(.activityFailed))
+        engine.handle(.jringHistoryFrame(.measurementHeader(segments: 260)))
+        for ordinal in 1...260 {
+            engine.handle(.jringHistoryFrame(.measurementSegment(index: ordinal & 0xff, blocks: 1)))
+            engine.handle(.jringHistoryFrame(.measurementBlock(index: 0)))
+        }
+        XCTAssertEqual(writer.doneCount, 1)
+        XCTAssertEqual(writer.count(stage: "partial"), 0)
+    }
+
+    func testTruncatedLowByteTransferStaysPartial() async throws {
+        let last = daysAgo(0)
+        let (engine, writer) = makeEngine(lastSync: last, watchdog: 0.05)
+        engine.runStartup()
+        engine.handle(.jringHistoryFrame(.activityFailed))
+        engine.handle(.jringHistoryFrame(.measurementHeader(segments: 288)))
+        for index in 1...32 {
+            engine.handle(.jringHistoryFrame(.measurementSegment(index: index, blocks: 1)))
+            engine.handle(.jringHistoryFrame(.measurementBlock(index: 0)))
+        }
+        try await Task.sleep(nanoseconds: 500_000_000)
+        XCTAssertEqual(writer.doneCount, 0)
+        XCTAssertEqual(writer.count(stage: "partial"), 1)
+        XCTAssertEqual(defaults.object(forKey: Self.lastSyncKey) as? Date, last)
+    }
+
     /// "done" fires exactly once, after day 0's heart rate — not per day — and records the sync point.
     func testDoneFiresOnceAfterDayZeroAndRecordsFinish() {
         let now = Date()

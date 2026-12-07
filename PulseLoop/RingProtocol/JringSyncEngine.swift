@@ -119,6 +119,10 @@ final class JringSyncEngine: RingSyncEngine {
         var segments: Int?
         var segment: Int?
         var segmentBlocks: Int?
+        var receivedSegments = 0
+        var completedSegments = 0
+        var nextBlock = 0
+        var segmentComplete = false
     }
 
     private var history: HistoryRun?
@@ -182,30 +186,78 @@ final class JringSyncEngine: RingSyncEngine {
         switch (run.phase, frame) {
         case (.activity, .activity):
             armStepTimer(seconds: activityQuietSeconds, timedOut: false)
-        case (.activity, .activityFailed), (.measurement, .measurementEnd):
+        case (.activity, .activityFailed):
             // The vendor uses 0x90 as an empty activity-day terminal.
+            advanceHistory()
+        case (.measurement, .measurementEnd):
+            if let expected = run.segments, run.completedSegments != expected {
+                history?.incomplete = true
+                emitHistoryDetail(run, reason: "end before all segments")
+            }
             advanceHistory()
         case (.measurement, .measurementFailed):
             history?.incomplete = true
             advanceHistory()
         case let (.measurement, .measurementHeader(segments)):
+            if run.segments != nil { history?.incomplete = true }
             history?.segments = segments
             armStepTimer(seconds: stepWatchdogSeconds, timedOut: true)
         case let (.measurement, .measurementSegment(index, blocks)):
-            history?.segment = index
-            history?.segmentBlocks = blocks
-            armStepTimer(seconds: stepWatchdogSeconds, timedOut: true)
+            beginMeasurementSegment(index: index, blocks: blocks, run: run)
         case let (.measurement, .measurementBlock(index)):
-            // Vendor end-by-count: the last segment's last block (`b1 == a1 && c1 == index + 1`).
-            if let segments = run.segments, run.segment == segments, run.segmentBlocks == index + 1 {
-                advanceHistory()
-            } else {
-                armStepTimer(seconds: stepWatchdogSeconds, timedOut: true)
-            }
+            acceptMeasurementBlock(index: index, run: run)
         default:
             // A late frame from the step before (e.g. an `FF` after an end-by-count) is not ours.
             break
         }
+    }
+
+    // The segment total is u16; the wire index is u8. Compare actual received
+    // segments, allowing a sequential wrap, not just the last index. A missing
+    // segment/block remains incomplete even if the final index is observed.
+    private func beginMeasurementSegment(index: Int, blocks: Int, run: HistoryRun) {
+        let ordinal = run.receivedSegments + 1
+        if index != (ordinal & 0xff) || blocks < 1 || (run.segment != nil && !run.segmentComplete) {
+            history?.incomplete = true
+        }
+        history?.receivedSegments = ordinal
+        history?.segment = index
+        history?.segmentBlocks = blocks
+        history?.nextBlock = 0
+        history?.segmentComplete = false
+        armStepTimer(seconds: stepWatchdogSeconds, timedOut: true)
+    }
+
+    private func acceptMeasurementBlock(index: Int, run: HistoryRun) {
+        guard let blocks = run.segmentBlocks, !run.segmentComplete else {
+            history?.incomplete = true
+            armStepTimer(seconds: stepWatchdogSeconds, timedOut: true)
+            return
+        }
+        if index != run.nextBlock { history?.incomplete = true }
+        history?.nextBlock = index + 1
+        if index + 1 == blocks {
+            history?.segmentComplete = true
+            history?.completedSegments += 1
+            if let expected = run.segments, let segment = run.segment,
+               segment == (expected & 0xff),
+               (expected <= 255 || run.receivedSegments >= expected) {
+                if run.receivedSegments != expected { history?.incomplete = true }
+                if let current = history, current.completedSegments != expected {
+                    history?.incomplete = true
+                    emitHistoryDetail(current, reason: "missing segments")
+                }
+                advanceHistory()
+                return
+            }
+        }
+        armStepTimer(seconds: stepWatchdogSeconds, timedOut: true)
+    }
+
+    private func emitHistoryDetail(_ run: HistoryRun, reason: String) {
+        let expected = run.segments.map(String.init) ?? "unknown"
+        writer?.emit(.historySyncProgress(stage:
+            "JRing day \(run.day): \(reason), completed segments \(run.completedSegments)/\(expected)"))
     }
 
     /// 10 dd → 16 dd of the same day → 10 dd of the next-newer day; after day 0's 16, finish.
@@ -224,6 +276,10 @@ final class JringSyncEngine: RingSyncEngine {
         run.segments = nil
         run.segment = nil
         run.segmentBlocks = nil
+        run.receivedSegments = 0
+        run.completedSegments = 0
+        run.nextBlock = 0
+        run.segmentComplete = false
         history = run
         requestCurrentStep()
     }
@@ -250,7 +306,12 @@ final class JringSyncEngine: RingSyncEngine {
         stepTimer = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
             guard let self, !Task.isCancelled else { return }
-            if timedOut { self.history?.incomplete = true }
+            if timedOut {
+                self.history?.incomplete = true
+                if let run = self.history, run.phase == .measurement {
+                    self.emitHistoryDetail(run, reason: "history timeout")
+                }
+            }
             self.advanceHistory()
         }
     }
