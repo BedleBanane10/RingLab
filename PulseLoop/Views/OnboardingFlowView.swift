@@ -164,8 +164,7 @@ struct OnboardingWelcomeView: View {
     private let features = [
         OnboardingItem(icon: "dollarsign.circle.fill", title: "No subscription", detail: "Own your ring data", tint: PulseColors.success),
         OnboardingItem(icon: "lock.shield.fill", title: "Privacy first", detail: "Stays on your device", tint: PulseColors.info),
-        OnboardingItem(icon: "sparkles", title: "AI coach", detail: "Learns your baseline", tint: PulseColors.accent),
-        OnboardingItem(icon: "waveform.path.ecg", title: "Your vitals", detail: "HR, SpO₂, HRV, stress", tint: PulseColors.heartRate),
+        OnboardingItem(icon: "waveform.path.ecg", title: "Your vitals", detail: "Heart rate, SpO₂", tint: PulseColors.heartRate),
         OnboardingItem(icon: "moon.stars.fill", title: "Sleep tracking", detail: "Stages & trends", tint: PulseColors.sleep),
         OnboardingItem(icon: "figure.run", title: "Workouts", detail: "Live activity tracking", tint: PulseColors.steps),
     ]
@@ -198,7 +197,7 @@ struct OnboardingWelcomeView: View {
 
                 Spacer().frame(height: (14 * s).rounded())
 
-                FittedOnboardingHeader(title: "Set up PulseLoop", subtitle: headerSubtitle, s: s)
+                FittedOnboardingHeader(title: "Set up RingLab", subtitle: headerSubtitle, s: s)
 
                 Spacer().frame(height: (16 * s).rounded())
 
@@ -216,7 +215,7 @@ struct OnboardingWelcomeView: View {
         ScrollView {
             VStack(spacing: 18) {
                 logo(size: 92)
-                CompactOnboardingHeader(title: "Set up PulseLoop", subtitle: headerSubtitle)
+                CompactOnboardingHeader(title: "Set up RingLab", subtitle: headerSubtitle)
                 LazyVGrid(columns: columns, spacing: 12) {
                     ForEach(features) { feature in
                         VStack(spacing: 8) {
@@ -441,7 +440,7 @@ struct OnboardingBaselineView: View {
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             OnboardingActionFooter {
-                PrimaryButton(title: "Start using PulseLoop", systemImage: "arrow.right", action: finish)
+                PrimaryButton(title: "Start using RingLab", systemImage: "arrow.right", action: finish)
             }
         }
         .onAppear {

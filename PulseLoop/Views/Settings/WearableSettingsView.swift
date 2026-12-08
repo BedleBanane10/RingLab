@@ -8,6 +8,8 @@ struct WearableSettingsView: View {
     @Environment(RingSyncCoordinator.self) private var coordinator
     @Query private var devices: [Device]
     @Binding var path: NavigationPath
+    @State private var showAdvanced = false
+    @State private var showGestures = false
 
     /// Colmi reports battery in-band (not via a GATT characteristic), so it lands on the persisted
     /// `Device` rather than `ble.batteryPercent`. Mirror the header's fallback so this never shows "--"
@@ -31,7 +33,7 @@ struct WearableSettingsView: View {
     }()
 
     private var lastSyncedLabel: String {
-        guard let date = coordinator.lastSyncAt else { return "Not yet" }
+        guard let date = coordinator.lastSyncAt ?? devices.first?.lastSyncAt else { return "Not yet" }
         return Self.relativeFormatter.localizedString(for: date, relativeTo: Date())
     }
 
@@ -43,24 +45,37 @@ struct WearableSettingsView: View {
                         FormValueRow(title: "Device") { Text(wearableDisplayName).foregroundStyle(PulseColors.textMuted) }
                         FormValueRow(title: "Battery") { Text(batteryPercent.map { "\($0)%" } ?? "--").foregroundStyle(PulseColors.textMuted) }
                         FormValueRow(title: "Last synced") { Text(lastSyncedLabel).foregroundStyle(PulseColors.textMuted) }
-                        if let date = devices.first?.lastFullSyncAt {
-                            FormValueRow(title: "Last full history") {
-                                Text(date, style: .relative).foregroundStyle(PulseColors.textMuted)
+                        FormValueRow(title: "Sync status") {
+                            Text(coordinator.isSyncing ? "Syncing…" : (coordinator.syncError == nil ? "Idle" : "Partial"))
+                                .foregroundStyle(PulseColors.textMuted)
+                        }
+                        if let error = coordinator.syncError, !coordinator.isSyncing {
+                            Text(error).font(.footnote).foregroundStyle(PulseColors.textMuted).padding(.horizontal, 16)
+                        }
+                    }
+                    SecondaryButton(title: coordinator.isSyncing ? "Syncing…" : "Sync now",
+                                    systemImage: "clock.arrow.circlepath") { coordinator.syncNow() }
+                        .disabled(coordinator.isSyncing)
+                    if ble.activeDeviceType == .jring {
+                        DisclosureGroup("Gesture test", isExpanded: $showGestures) {
+                            RingLabGestureSection()
+                        }
+                        .padding(.horizontal, 8)
+                    }
+                    DisclosureGroup("Advanced diagnostics", isExpanded: $showAdvanced) {
+                        VStack(spacing: 16) {
+                            if let stage = coordinator.syncStage { Text(stage).font(.footnote) }
+                            if let date = devices.first?.lastFullSyncAt {
+                                Text("Last complete history: " + date.formatted(date: .abbreviated, time: .shortened))
+                                    .font(.footnote)
+                            }
+                            BatteryHistorySection()
+                            if ble.activeDeviceType == .jring {
+                                RingLabCoverageSection(device: devices.first)
                             }
                         }
-                        if let stage = coordinator.syncStage {
-                            Text(stage).font(.footnote).padding(.horizontal, 16)
-                        }
-                        if let error = coordinator.syncError {
-                            Text(error).font(.footnote).foregroundStyle(PulseColors.warning).padding(.horizontal, 16)
-                        }
                     }
-                    BatteryHistorySection()
-                    if ble.activeDeviceType == .jring {
-                        RingLabCoverageSection(device: devices.first)
-                        RingLabGestureSection()
-                    }
-                    SecondaryButton(title: "Sync now", systemImage: "clock.arrow.circlepath") { coordinator.syncNow() }
+                    .padding(.horizontal, 8)
                     SecondaryButton(title: "Find ring", systemImage: "bell.fill") { coordinator.findRing() }
                     SecondaryButton(title: "Disconnect", systemImage: "xmark.circle") { ble.disconnect() }
                     SecondaryButton(title: "Forget ring", systemImage: "trash") { ble.forget() }

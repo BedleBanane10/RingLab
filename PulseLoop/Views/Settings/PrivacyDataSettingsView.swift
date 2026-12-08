@@ -133,23 +133,6 @@ struct PrivacyDataSettingsView: View {
                     }
                 }
 
-                SettingsGroup(
-                    header: "Demo data",
-                    footer: "Sample data for exploring the app without a ring."
-                ) {
-                    actionRow("Clear demo data", systemImage: "trash") {
-                        SeedData.clearAll(modelContext)
-                        let fresh = UserProfile()
-                        fresh.onboardingCompleted = true
-                        fresh.baselineCompleted = true
-                        modelContext.insert(fresh)
-                        try? modelContext.save()
-                    }
-                    actionRow("Reseed demo data", systemImage: "arrow.clockwise") {
-                        SeedData.clearAll(modelContext)
-                        SeedData.seedDemo(modelContext, completeOnboarding: true)
-                    }
-                }
             }
             .padding()
         }

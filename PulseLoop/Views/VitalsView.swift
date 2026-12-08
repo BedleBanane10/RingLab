@@ -28,7 +28,7 @@ struct VitalsView: View {
 
     /// Canonical Vitals card order (used until the user reorders). Card id = `MetricKey`.
     private static let defaultOrder: [MetricKey] = [
-        .heartRate, .spo2, .bloodPressureSystolic, .hrv, .stress, .fatigue, .bloodSugar, .temperature
+        .heartRate, .spo2
     ]
 
     private var profile: UserProfile? { profiles.first }
@@ -89,15 +89,10 @@ struct VitalsView: View {
         // at once (jring: one `0x23` measurement returns HR + BP + SpO₂ + fatigue in a single `0x24`
         // packet) get a single "Measure Vitals" action. Everything else measures one metric at a time.
         let caps = store.capabilities
-        if caps.contains(.combinedVitalsMeasurement) {
-            QuickActionButton(label: "Measure Vitals", accent: true) { measuring = .vitals }
-        } else {
+        if caps.contains(.manualHeartRate) || caps.contains(.manualSpo2) {
             let spots: [(WearableCapability, String, MeasurementSheet.Kind)] = [
                 (.manualHeartRate, "Measure HR", .hr),
                 (.manualSpo2, "Measure SpO₂", .spo2),
-                (.manualHrv, "Measure HRV", .hrv),
-                (.manualStress, "Measure Stress", .stress),
-                (.manualTemperature, "Measure Temp", .temperature),
             ]
             let available = spots.filter { caps.contains($0.0) }
             if !available.isEmpty {

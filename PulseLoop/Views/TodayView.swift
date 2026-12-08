@@ -6,14 +6,11 @@ struct TodayView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(RingSyncCoordinator.self) private var coordinator
     @Environment(\.zoomNamespace) private var zoomNS
-    @Query(filter: #Predicate<CoachSummary> { $0.kind == "today" }, sort: \CoachSummary.updatedAt, order: .reverse)
-    private var todaySummaries: [CoachSummary]
     @Query private var profiles: [UserProfile]
     @Binding var path: NavigationPath
     @Binding var selectedTab: MainTab
     /// Whether the Today tab is on screen (adjacent tabs stay alive under the `.page` TabView).
     let isActive: Bool
-    @State private var coachStore = CoachSettingsStore.shared
     @State private var dataChange = PulseDataChange.shared
     /// Owns the prepared dashboard state. Created lazily in `.task` (never in `body`) so a `body`
     /// re-render never triggers DB work — it just reads the already-prepared store.
@@ -35,8 +32,7 @@ struct TodayView: View {
 
     /// Canonical Today tile order (used until the user reorders). Tile id = `MetricKey`.
     private static let defaultOrder: [MetricKey] = [
-        .steps, .nutrition, .sleep, .heartRate, .spo2, .hrv, .temperature,
-        .stress, .fatigue, .bloodSugar, .bloodPressureSystolic
+        .steps, .sleep, .heartRate, .spo2
     ]
 
     /// Nutrition has no wearable capability — its tile is gated on the feature's master toggle
@@ -46,8 +42,6 @@ struct TodayView: View {
         return prefs.masterEnabled && prefs.showOnToday
     }
 
-    private var summaryService: CoachSummaryService { CoachSummaryService(modelContext: modelContext) }
-    private var coachEnabled: Bool { coachStore.settings.coachMasterEnabled }
     private var units: UnitsPreference { profiles.first?.units ?? .metric }
 
     private var profile: UserProfile? { profiles.first }
@@ -62,41 +56,8 @@ struct TodayView: View {
             // One pre-`.task` frame before the store is built: themed background, zero DB work.
             return AnyView(PulseColors.background.ignoresSafeArea().task { ensureStore() })
         }
-        let summary = activeStore.summary
-        let hero = activeStore.hero
-        let coachSummary = todaySummaries.first { $0.scopeKey == CoachDataAccess.localDateString(Date()) }
         return AnyView(ScrollView {
             VStack(spacing: 16) {
-                // Top insight card. When the coach is on it owns this slot (tap → chat);
-                // otherwise the deterministic hero fills it. Only ever one card here, so the
-                // coach summary and the hero can't render the same content twice on one screen.
-                if coachEnabled, let coachSummary {
-                    Button {
-                        summaryService.openInChat(coachSummary)
-                    } label: {
-                        CoachMessageCard(
-                            headline: coachSummary.title,
-                            body: coachSummary.body,
-                            chips: coachSummary.chips
-                        )
-                    }
-                    .buttonStyle(.pulseTap)
-                } else if coachEnabled {
-                    // Coach on but no summary generated yet: offer the chat entry point.
-                    Button { CoachNavigation.shared.openRoot() } label: {
-                        CoachMessageCard(
-                            headline: summary.calibration.isCalibrating ? "Baseline in progress" : "Want a recap?",
-                            body: summary.calibration.isCalibrating
-                                ? "I can help explain what data is collected and what is still missing."
-                                : "Want a summary from the latest ring context? Tap to open the coach.",
-                            chips: []
-                        )
-                    }
-                    .buttonStyle(.pulseTap)
-                } else {
-                    HeroInsightCardView(title: hero.title, summary: hero.summary, chips: hero.chips)
-                }
-
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {
                     tiles(activeStore)
                 }
@@ -145,7 +106,6 @@ struct TodayView: View {
         .task {
             ensureStore()
             if isActive { store?.updateProfile(profile) }
-            if coachEnabled { await summaryService.refreshTodayIfNeeded() }
         }
         // Keep the dashboard live while on-screen: the persistence layer bumps one coalesced token
         // per batched save, so we refresh once per sync burst (not per packet) — and only while this

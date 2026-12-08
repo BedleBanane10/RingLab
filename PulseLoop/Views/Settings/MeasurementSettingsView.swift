@@ -61,16 +61,6 @@ struct MeasurementSettingsView: View {
             }
         }
 
-        SettingsGroup(
-            header: "Other vitals",
-            footer: "These vitals are recorded in the background throughout the day. The ring doesn't expose a separate interval for them, so each is a simple on/off."
-        ) {
-            if capabilities.contains(.spo2) { FormToggleRow(title: "Blood oxygen (SpO₂)", isOn: $spo2Enabled) }
-            if capabilities.contains(.stress) { FormToggleRow(title: "Stress", isOn: $stressEnabled) }
-            if capabilities.contains(.hrv) { FormToggleRow(title: "HRV", isOn: $hrvEnabled) }
-            if capabilities.contains(.temperature) { FormToggleRow(title: "Skin temperature", isOn: $temperatureEnabled) }
-        }
-
         PrimaryButton(title: "Save & sync to ring", systemImage: "checkmark") { save() }
 
         if let saveStatus {

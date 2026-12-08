@@ -343,7 +343,7 @@ final class RingSyncCoordinator {
     /// persisted measurement config is pushed into the engine first so the connect handshake reflects
     /// it (the engine emits the commands itself, so we don't double-send here).
     func runStartupSequence() {
-        guard client.state == .connected, !isSyncing else { return }
+        guard client.state == .connected else { return }
         if let device = DeviceRepository.current(context: context) {
             let config = MeasurementConfigRepository.configOrDefault(deviceId: device.id, context: context)
             engine?.setMeasurementSettings(config.asSettings)

@@ -214,13 +214,10 @@ struct MainTabView: View {
     @Environment(RingSyncCoordinator.self) private var coordinator
     @Environment(\.modelContext) private var modelContext
     @State private var selected: MainTab
-    @State private var nav = CoachNavigation.shared
-    @State private var coachStore = CoachSettingsStore.shared
+
     /// Card-reorder edit mode, entered inside a tab but chromed here: the Done bar floats above the
     /// tab bar and the coach FAB has to step aside.
     @State private var reorder = CardReorderSession.shared
-    /// Route requested from inside the Coach sheet, pushed once the sheet dismisses.
-    @State private var pendingCoachRoute: AppRoute?
 
     init(path: Binding<NavigationPath>) {
         self._path = path
@@ -232,7 +229,6 @@ struct MainTabView: View {
         _selected = State(initialValue: requested == .coach ? .today : requested)
     }
 
-    private var coachEnabled: Bool { coachStore.settings.coachMasterEnabled }
     private var visibleTabs: [MainTab] {
         // Coach is intentionally NOT a tab — it opens as a sheet. Keeping it a tab
         // pushed the count to 6 and iOS collapsed everything into a "More" tab.
@@ -253,20 +249,6 @@ struct MainTabView: View {
         }
     }
 
-    /// A card tapped inside the chat can't push onto `path` directly: the sheet
-    /// sits outside this NavigationStack, so the detail would slide in behind it. Park
-    /// the route and dismiss; `pushPendingCoachRoute` runs once the sheet is gone.
-    private func requestCoachRoute(_ route: AppRoute) {
-        pendingCoachRoute = route
-        nav.showCoach = false
-    }
-
-    private func pushPendingCoachRoute() {
-        guard let route = pendingCoachRoute else { return }
-        pendingCoachRoute = nil
-        path.append(route)
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             AppHeader(path: $path)
@@ -280,16 +262,6 @@ struct MainTabView: View {
                 }
             }
             .pulseGlassContainer(spacing: 8)
-            if let error = coordinator.syncError {
-                HStack {
-                    Text(error).font(.caption)
-                    Spacer()
-                    Button("Retry") { coordinator.runStartupSequence() }
-                }
-                .padding(.horizontal)
-                .padding(.vertical, 8)
-                .accessibilityElement(children: .contain)
-            }
             if #available(iOS 26, *) {
                 // iOS 26+: native TabView renders Apple's stock Liquid Glass tab bar —
                 // real lensing, morphing selection, and content diffusing under the bar.
@@ -320,18 +292,7 @@ struct MainTabView: View {
             }
         }
         .animation(.easeInOut(duration: 0.25), value: coordinator.isSyncing)
-        .animation(PulseMotion.materialize, value: coachEnabled)   // FAB materializes in/out
         .animation(PulseMotion.materialize, value: reorder.isEditing)
-        // Floating Coach chat bubble, bottom-right, hovering above the tab bar. It steps aside while
-        // reordering: the cards are disabled then anyway, and the Done bar wants the full width.
-        .overlay(alignment: .bottomTrailing) {
-            if coachEnabled && !reorder.isEditing {
-                CoachFAB { CoachNavigation.shared.openRoot() }
-                    .padding(.trailing, 18)
-                    .padding(.bottom, PulseLayout.floatingBottomInset)
-                    .transition(.scale(scale: 0.6).combined(with: .opacity))
-            }
-        }
         // Reorder chrome lives here, not in the tab: only at this level can it clear the tab bar (which
         // is Apple's own on iOS 26) and coexist with the FAB.
         .overlay(alignment: .bottom) {
@@ -343,19 +304,6 @@ struct MainTabView: View {
         }
         // Leaving the tab abandons its edit mode; the tab's own observer persists the order.
         .onChange(of: selected) { _, _ in reorder.end() }
-        .onChange(of: coachEnabled) { _, enabled in
-            // Coach turned off — dismiss the sheet and clear any pending deep link.
-            if !enabled { nav.requestedConversationId = nil; nav.showCoach = false }
-        }
-        // Coach opens as a sheet (swipe-to-dismiss) instead of a tab, so it never
-        // crowds the tab bar. All entry points set `nav.showCoach`.
-        .sheet(isPresented: $nav.showCoach, onDismiss: pushPendingCoachRoute) {
-            CoachView(
-                onOpenWorkout: { requestCoachRoute(.activityDetail($0)) },
-                onOpenMeal: { requestCoachRoute(.mealDetail($0)) }
-            )
-                .presentationDragIndicator(.visible) // grabber ("pull tab") at the top of the sheet
-        }
         .background(PulseColors.background.ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
     }
@@ -367,87 +315,11 @@ struct AppHeader: View {
     @Binding var path: NavigationPath
     @Environment(RingBLEClient.self) private var ble
     @Query private var devices: [Device]
-    @Query private var profiles: [UserProfile]
-
-    /// Profile's first name (text before the first space), or nil when no name is set.
-    private var firstName: String? {
-        guard let full = profiles.first?.name?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !full.isEmpty else { return nil }
-        return full.split(separator: " ").first.map(String.init) ?? full
-    }
-
-    /// A rotating, time-of-day greeting. Each variant is a `lead` phrase plus a `suffix`
-    /// (usually "" or "?") so it composes both with a name — "\(lead), \(name)\(suffix)" — and
-    /// without — "\(lead)\(suffix)". The pick advances every 2 hours (and differs day to day),
-    /// so it stays stable within each 2-hour block — no flicker as the view re-renders.
-    private var greeting: (lead: String, suffix: String) {
-        let now = Date()
-        let cal = Calendar.current
-        let hour = cal.component(.hour, from: now)
-        let day = cal.ordinality(of: .day, in: .year, for: now) ?? 0
-        // 12 two-hour blocks per day; a global block index rotates the variant every 2 hours.
-        let block = day * 12 + hour / 2
-        let variants = Self.greetingVariants(hour: hour)
-        return variants[block % variants.count]
-    }
-
-    private static func greetingVariants(hour: Int) -> [(lead: String, suffix: String)] {
-        switch hour {
-        case 5..<12: // Morning
-            return [
-                ("Good morning", ""),
-                ("Rise and shine", ""),
-                ("Ready for a run", "?"),
-                ("Ready to seize the day", "?"),
-                ("Fresh start", "")
-            ]
-        case 12..<17: // Afternoon
-            return [
-                ("Good afternoon", ""),
-                ("Keeping the momentum", "?"),
-                ("Staying on track", "?"),
-                ("How's the day treating you", "?"),
-                ("Powering through", "?")
-            ]
-        case 17..<22: // Evening
-            return [
-                ("Good evening", ""),
-                ("How was your day", "?"),
-                ("Time to unwind", ""),
-                ("Winding down", "?"),
-                ("Evening, champ", "")
-            ]
-        default: // Night (22–5)
-            return [
-                ("Good night", ""),
-                ("Time to wind down", ""),
-                ("Ready to rest", "?"),
-                ("Rest well", ""),
-                ("Burning the midnight oil", "?")
-            ]
-        }
-    }
-
     var body: some View {
-        let greeting = self.greeting
         HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 1) {
-                if let firstName {
-                    // Two lines: greeting on top, name below — avoids truncating a long name.
-                    Text("\(greeting.lead),")
-                        .font(PulseFont.footnote)
-                        .foregroundStyle(PulseColors.textMuted)
-                    Text("\(firstName)\(greeting.suffix)")
-                        .font(PulseFont.title2.weight(.semibold))
-                        .foregroundStyle(PulseColors.textPrimary)
-                        .lineLimit(1)
-                } else {
-                    Text("\(greeting.lead)\(greeting.suffix)")
-                        .font(PulseFont.title3)
-                        .foregroundStyle(PulseColors.textPrimary)
-                        .lineLimit(1)
-                }
-            }
+            Text("RingLab")
+                .font(PulseFont.title2.weight(.semibold))
+                .foregroundStyle(PulseColors.textPrimary)
             Spacer(minLength: 8)
             // Clean top bar: just the live connection status. Settings is in the tab
             // bar; Coach is the floating bubble above the tab bar.
