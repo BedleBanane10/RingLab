@@ -61,6 +61,7 @@ final class JringSyncEngine: RingSyncEngine {
     }
 
     func runStartup() {
+        guard history == nil else { return }
         // Claim the ring first (0x48) so it streams to us even if another app held it, then push the
         // user profile (0x02) + any BP calibration (0x33) the ring needs for its on-device algorithms,
         // then the canonical status → time → locale → monitoring → capabilities → history flow.
@@ -104,7 +105,7 @@ final class JringSyncEngine: RingSyncEngine {
     /// requests on the previous transfer's end (`fm.java:1074-1120`); `onGetMultipleSportData`
     /// (`DupMainActivity.java:1096-1127`) then steps `day -= 1`, and below 0 saves the sync-finish time.
     private struct HistoryRun {
-        enum Phase { case activity, measurement }
+        enum Phase { case activity, measurement, committing }
         /// Saved as the ring's last-finished time when the run completes — the *start*, like the
         /// vendor's `timeSyncEnd`, so records logged while the loop ran are re-read next time.
         let startedAt: Date
@@ -115,6 +116,11 @@ final class JringSyncEngine: RingSyncEngine {
         /// A step ended on the watchdog rather than the ring's own terminator: still move on, but don't
         /// record the run as finished, so the next sync re-reads the same days.
         var incomplete = false
+        var dayIncomplete = false
+        var todayComplete = false
+        var deferredHistory = false
+        var remainingDays: [Int] = []
+        let id = UUID()
         // `16 dd` end-by-count bookkeeping (vendor `a1`/`b1`/`c1`, `bad.java:3865-3884`).
         var segments: Int?
         var segment: Int?
@@ -127,6 +133,51 @@ final class JringSyncEngine: RingSyncEngine {
 
     private var history: HistoryRun?
     private var stepTimer: Task<Void, Never>?
+    private var stepDeadline: Date?
+
+    // Per calendar day, per ring. A partial transfer is an attempt, not a completed day.
+    // Persist attempts at dispatch so reconnects and process restarts cannot hammer history.
+    private struct DayAttempt: Codable {
+        let at: Date
+        let closedDay: Bool
+        let complete: Bool
+    }
+
+    private var ledgerKey: String? {
+        writer?.deviceIdentifier.map { "ringlab.jring.historyLedger.v1.\($0)" }
+    }
+
+    private func loadLedger() -> [String: DayAttempt] {
+        guard let key = ledgerKey, let data = defaults.data(forKey: key) else { return [:] }
+        return (try? JSONDecoder().decode([String: DayAttempt].self, from: data)) ?? [:]
+    }
+
+    private func dayKey(_ offset: Int, from date: Date) -> String {
+        let calendar = Calendar.current
+        let day = calendar.date(byAdding: .day, value: -offset, to: calendar.startOfDay(for: date)) ?? date
+        return String(Int(day.timeIntervalSince1970))
+    }
+
+    private func recordAttempt(_ run: HistoryRun, complete: Bool) {
+        guard !run.vitalsOnly, let key = ledgerKey else { return }
+        var ledger = loadLedger()
+        let dateKey = dayKey(run.day, from: run.startedAt)
+        ledger[dateKey] = DayAttempt(at: now(), closedDay: run.day > 0, complete: complete)
+        let cutoff = now().addingTimeInterval(-10 * 86_400)
+        ledger = ledger.filter { $0.value.at >= cutoff }
+        if let encoded = try? JSONEncoder().encode(ledger) { defaults.set(encoded, forKey: key) }
+    }
+
+    private func canRead(_ day: Int, attempt: DayAttempt?, at date: Date, manual: Bool) -> Bool {
+        guard let attempt else { return true }
+        if day > 0 && attempt.closedDay && attempt.complete { return false }
+        if manual { return true }
+        // A day previously read while it was still in progress needs one final catch-up.
+        if day > 0 && !attempt.closedDay { return true }
+        let age = date.timeIntervalSince(attempt.at)
+        let cooldown: TimeInterval = day == 0 ? 30 * 60 : 24 * 60 * 60
+        return age < 0 || age >= cooldown
+    }
 
     /// Start the loop at the oldest day this ring hasn't finished syncing. No-op while a loop is already
     /// running (a manual sync mid-loop): that loop still reaches today and reports "done".
@@ -134,13 +185,26 @@ final class JringSyncEngine: RingSyncEngine {
     /// The vendor also skips a sync started under 300 s after the last one. We don't: `runStartup` only
     /// runs on connect or an explicit sync, which must end in "done" to clear the progress bar, and
     /// re-reading today is idempotent (buckets upsert by start time; history samples dedupe).
-    private func startFullHistory() {
+    private func startFullHistory(manual: Bool = false) {
         guard history == nil else { return }
         let startedAt = now()
-        history = HistoryRun(startedAt: startedAt, vitalsOnly: false,
-                             day: daysToSync(asOf: startedAt), phase: .activity)
+        let ledger = loadLedger()
+        let candidates = Array(0...daysToSync(asOf: startedAt))
+        let days = candidates.filter {
+            canRead($0, attempt: ledger[dayKey($0, from: startedAt)], at: startedAt, manual: manual)
+        }
+        guard let first = days.first else { return }
+        let deferred = candidates.contains { day in
+            guard !days.contains(day), let attempt = ledger[dayKey(day, from: startedAt)] else { return false }
+            return day > 0 && !attempt.complete
+        }
+        history = HistoryRun(startedAt: startedAt, vitalsOnly: false, day: first, phase: .activity,
+                             deferredHistory: deferred, remainingDays: Array(days.dropFirst()))
         requestCurrentStep()
     }
+
+    /// Explicit user action: retry today's and unresolved closed days, never replay the handshake.
+    func syncHistoryManually() { startFullHistory(manual: true) }
 
     /// `iMax` from `autoSync`: calendar days between the last finished sync and today, clamped to 0...6.
     /// A ring never synced here gets the full 6 (vendor default `"0"` → epoch → capped).
@@ -159,13 +223,17 @@ final class JringSyncEngine: RingSyncEngine {
 
     private func requestCurrentStep() {
         guard let run = history else { return }
+        stepDeadline = now().addingTimeInterval(120)
         switch run.phase {
         case .activity:
+            recordAttempt(run, complete: false)
             emitProgress("activity", day: run.day)
             writer?.enqueue(encoder.makeHistoryQueryCommand(day: run.day))
         case .measurement:
             if !run.vitalsOnly { emitProgress("heart rate", day: run.day) }
             writer?.enqueue(encoder.makeHistoryMeasurementQueryCommand(day: run.day))
+        case .committing:
+            return
         }
         armStepTimer(seconds: stepWatchdogSeconds, timedOut: true)
     }
@@ -191,15 +259,15 @@ final class JringSyncEngine: RingSyncEngine {
             advanceHistory()
         case (.measurement, .measurementEnd):
             if let expected = run.segments, run.completedSegments != expected {
-                history?.incomplete = true
+                markIncomplete()
                 emitHistoryDetail(run, reason: "end before all segments")
             }
             advanceHistory()
         case (.measurement, .measurementFailed):
-            history?.incomplete = true
+            markIncomplete()
             advanceHistory()
         case let (.measurement, .measurementHeader(segments)):
-            if run.segments != nil { history?.incomplete = true }
+            if run.segments != nil { markIncomplete() }
             history?.segments = segments
             armStepTimer(seconds: stepWatchdogSeconds, timedOut: true)
         case let (.measurement, .measurementSegment(index, blocks)):
@@ -218,7 +286,7 @@ final class JringSyncEngine: RingSyncEngine {
     private func beginMeasurementSegment(index: Int, blocks: Int, run: HistoryRun) {
         let ordinal = run.receivedSegments + 1
         if index != (ordinal & 0xff) || blocks < 1 || (run.segment != nil && !run.segmentComplete) {
-            history?.incomplete = true
+            markIncomplete()
         }
         history?.receivedSegments = ordinal
         history?.segment = index
@@ -230,11 +298,11 @@ final class JringSyncEngine: RingSyncEngine {
 
     private func acceptMeasurementBlock(index: Int, run: HistoryRun) {
         guard let blocks = run.segmentBlocks, !run.segmentComplete else {
-            history?.incomplete = true
+            markIncomplete()
             armStepTimer(seconds: stepWatchdogSeconds, timedOut: true)
             return
         }
-        if index != run.nextBlock { history?.incomplete = true }
+        if index != run.nextBlock { markIncomplete() }
         history?.nextBlock = index + 1
         if index + 1 == blocks {
             history?.segmentComplete = true
@@ -242,9 +310,9 @@ final class JringSyncEngine: RingSyncEngine {
             if let expected = run.segments, let segment = run.segment,
                segment == (expected & 0xff),
                (expected <= 255 || run.receivedSegments >= expected) {
-                if run.receivedSegments != expected { history?.incomplete = true }
+                if run.receivedSegments != expected { markIncomplete() }
                 if let current = history, current.completedSegments != expected {
-                    history?.incomplete = true
+                    markIncomplete()
                     emitHistoryDetail(current, reason: "missing segments")
                 }
                 advanceHistory()
@@ -260,7 +328,11 @@ final class JringSyncEngine: RingSyncEngine {
             "JRing day \(run.day): \(reason), completed segments \(run.completedSegments)/\(expected)"))
     }
 
-    /// 10 dd → 16 dd of the same day → 10 dd of the next-newer day; after day 0's 16, finish.
+    private func markIncomplete() {
+        history?.incomplete = true
+        history?.dayIncomplete = true
+    }
+
     private func advanceHistory() {
         stepTimer?.cancel()
         stepTimer = nil
@@ -268,11 +340,42 @@ final class JringSyncEngine: RingSyncEngine {
         switch run.phase {
         case .activity:
             run.phase = .measurement
+            history = run
+            requestCurrentStep()
         case .measurement:
-            guard !run.vitalsOnly, run.day > 0 else { return finishHistory() }
-            run.day -= 1
-            run.phase = .activity
+            // Commit before recording completion. Partial data is also preserved.
+            run.phase = .committing
+            history = run
+            let id = run.id
+            let day = run.day
+            guard let writer else { finishDay(id: id, day: day, saved: false); return }
+            writer.commitDeliveredHistory { [weak self] saved in
+                self?.finishDay(id: id, day: day, saved: saved)
+            }
+        case .committing:
+            return
         }
+    }
+
+    private func finishDay(id: UUID, day: Int, saved: Bool) {
+        guard var run = history, run.id == id, run.day == day, run.phase == .committing else { return }
+        if !saved {
+            run.incomplete = true
+            run.dayIncomplete = true
+        }
+        recordAttempt(run, complete: !run.dayIncomplete)
+        if !run.vitalsOnly && run.day == 0 { run.todayComplete = !run.dayIncomplete }
+        history = run
+        guard !run.vitalsOnly, !run.remainingDays.isEmpty else { finishHistory(); return }
+        // Day offsets are relative to the ring's local midnight. Don't cross it mid-pass.
+        guard Calendar.current.isDate(run.startedAt, inSameDayAs: now()) else {
+            history?.deferredHistory = true
+            finishHistory()
+            return
+        }
+        run.day = run.remainingDays.removeFirst()
+        run.phase = .activity
+        run.dayIncomplete = false
         run.segments = nil
         run.segment = nil
         run.segmentBlocks = nil
@@ -288,26 +391,31 @@ final class JringSyncEngine: RingSyncEngine {
     private func finishHistory() {
         guard let run = history else { return }
         history = nil
-        if !run.vitalsOnly, !run.incomplete, let key = lastSyncKey {
-            defaults.set(run.startedAt, forKey: key)
-        }
-        if run.incomplete {
-            writer?.emit(.historySyncProgress(stage: "partial"))
-        } else if run.vitalsOnly {
-            writer?.emit(.historySyncProgress(stage: "jring vitals done"))
-        } else {
+        if run.vitalsOnly {
+            writer?.emit(.historySyncProgress(stage: run.incomplete ? "partial" : "jring vitals done"))
+        } else if run.todayComplete && !run.incomplete && !run.deferredHistory {
+            if let key = lastSyncKey { defaults.set(run.startedAt, forKey: key) }
             writer?.emit(.historySyncFinished)
+        } else if run.todayComplete {
+            writer?.emit(.historySyncProgress(stage: "jring recent done"))
+        } else if run.incomplete || run.deferredHistory {
+            writer?.emit(.historySyncProgress(stage: "partial"))
+        } else {
+            writer?.emit(.historySyncProgress(stage: "jring history saved"))
         }
     }
 
     /// One timer per step: the quiet window that ends a `10 dd`, or the watchdog for a silent step.
     private func armStepTimer(seconds: TimeInterval, timedOut: Bool) {
         stepTimer?.cancel()
+        let remaining = max(0, stepDeadline?.timeIntervalSince(now()) ?? seconds)
+        let delay = min(seconds, remaining)
+        let deadlineReached = remaining <= seconds
         stepTimer = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard let self, !Task.isCancelled else { return }
-            if timedOut {
-                self.history?.incomplete = true
+            if timedOut || deadlineReached {
+                self.markIncomplete()
                 if let run = self.history, run.phase == .measurement {
                     self.emitHistoryDetail(run, reason: "history timeout")
                 }
@@ -319,6 +427,7 @@ final class JringSyncEngine: RingSyncEngine {
     private func resetHistory() {
         stepTimer?.cancel()
         stepTimer = nil
+        stepDeadline = nil
         history = nil
     }
 
@@ -414,6 +523,7 @@ final class JringSyncEngine: RingSyncEngine {
     func unbind() {
         writer?.enqueue(encoder.makeBindCommand(action: 5))
         if let key = lastSyncKey { defaults.removeObject(forKey: key) }
+        if let key = ledgerKey { defaults.removeObject(forKey: key) }
     }
 
     func startHeartRate() {

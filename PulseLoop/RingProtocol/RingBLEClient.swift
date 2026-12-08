@@ -290,7 +290,8 @@ final class RingBLEClient: NSObject {
 
     /// Silently reconnect to the last paired ring (used on launch). Falls back to scanning.
     func connectLastKnown() {
-        guard isBluetoothReady, let id = lastKnownIdentifier else { return }
+        guard isBluetoothReady, state != .connected, state != .connecting,
+              state != .reconnecting, let id = lastKnownIdentifier else { return }
         if let known = central.retrievePeripherals(withIdentifiers: [id]).first {
             beginConnect(
                 to: known,

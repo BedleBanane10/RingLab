@@ -308,6 +308,7 @@ final class EventPersistenceSubscriber {
             let device = MetricsService.fetchDevices(context).first ?? Device()
             device.state = state
             device.bleAddressHint = address ?? device.bleAddressHint
+            if state != .connected { seenHistoryKeys.removeAll(keepingCapacity: true) }
             if state == .connected {
                 device.lastConnectedAt = Date()
                 if device.deviceType != .rwfit && device.deviceType != .jring { device.lastSyncAt = Date() }
@@ -447,7 +448,10 @@ final class EventPersistenceSubscriber {
         case let .syncProgress(stage):
             // Stamp the *completion* of a full history sync so the coach freshness gate can tell a
             // finished sync from a bare CONNECT (`lastSyncAt`, re-stamped every connect).
-            if stage == "partial" || stage == "jring vitals done" {
+            if stage == "jring recent done", let device = DeviceRepository.current(context: context) {
+                device.lastSyncAt = Date()
+            }
+            if ["partial", "jring vitals done", "jring recent done", "jring history saved"].contains(stage) {
                 seenHistoryKeys.removeAll(keepingCapacity: true)
                 DailyCalorieEstimator.flushDirty(context: context)
             }

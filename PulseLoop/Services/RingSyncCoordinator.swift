@@ -343,6 +343,7 @@ final class RingSyncCoordinator {
     /// persisted measurement config is pushed into the engine first so the connect handshake reflects
     /// it (the engine emits the commands itself, so we don't double-send here).
     func runStartupSequence() {
+        guard client.state == .connected, !isSyncing else { return }
         if let device = DeviceRepository.current(context: context) {
             let config = MeasurementConfigRepository.configOrDefault(deviceId: device.id, context: context)
             engine?.setMeasurementSettings(config.asSettings)
@@ -363,7 +364,8 @@ final class RingSyncCoordinator {
         if client.activeDeviceType != .rwfit && client.activeDeviceType != .jring { lastSyncAt = Date() }
         // Show the progress bar immediately; the engine's own `.syncProgress` stages refine the
         // label and the `"done"` stage (or the stall timeout) clears it.
-        updateSync(stage: "Syncing…")
+        // JRing emits progress only if a history pass actually starts.
+        if client.activeDeviceType != .jring { updateSync(stage: "Syncing…") }
     }
 
     /// Live "Save" from the Measurement settings screen: persist nothing here (the view owns the model
@@ -402,8 +404,14 @@ final class RingSyncCoordinator {
     }
 
     func syncNow() {
-        guard client.state == .connected else { return }
-        runStartupSequence()
+        guard client.state == .connected, !isSyncing, !workoutHRActive else { return }
+        if let jring = engine as? JringSyncEngine {
+            syncError = nil
+            jring.syncHistoryManually()
+            client.readBattery()
+        } else {
+            runStartupSequence()
+        }
     }
 
     /// Pull-to-refresh entry point. When connected, re-run the sync sequence; otherwise try to
@@ -411,7 +419,7 @@ final class RingSyncCoordinator {
     /// on screen while replies stream back in.
     func pullToRefresh() async {
         if client.state == .connected {
-            runStartupSequence()
+            syncNow()
         } else if client.hasLastKnownRing {
             client.connectLastKnown()
         } else {
@@ -788,11 +796,11 @@ final class RingSyncCoordinator {
             // `collect` drops anything still inside the warm-up echo — the stale cached bpm the ring
             // fires back the instant the command lands, which is what used to end a measurement in ~2s.
             if hrState == .measuring { hrWindow.collect(bpm) }
-            resyncHistoryIfStale()
+            if client.activeDeviceType != .jring { resyncHistoryIfStale() }
         case .activityUpdate, .batteryLevel:
             // All-day cadence events (≤5 min apart): each one is a BLE wake — the only execution
             // window a backgrounded app reliably gets — so it doubles as the re-sync heartbeat.
-            resyncHistoryIfStale()
+            if client.activeDeviceType != .jring { resyncHistoryIfStale() }
         case .heartRateComplete:
             // The ring reported a genuine error/no-reading (worn incorrectly). Only fast-fail if this
             // measurement hasn't already produced a real reading.
@@ -903,11 +911,18 @@ final class RingSyncCoordinator {
             // Do not immediately launch another seven-day transfer from an incoming data event.
             // Manual sync remains available; the normal periodic interval is the retry floor.
             if client.activeDeviceType == .jring { lastResyncKickAt = Date() }
-            syncError = "History incomplete — retry Sync now."
+            syncError = "Some history could not be read. Received data saved where possible."
             endSync()
             return
         }
-        if stage == "jring vitals done" {
+        if stage == "jring recent done" {
+            lastSyncAt = Date()
+            lastResyncKickAt = Date()
+            syncError = "Latest day saved. Older history is incomplete."
+            endSync()
+            return
+        }
+        if stage == "jring vitals done" || stage == "jring history saved" {
             endSync()
             return
         }
@@ -922,7 +937,9 @@ final class RingSyncCoordinator {
         // Transition-guarded: Observation notifies on every set (no equality check), so an
         // unconditional write here would put the per-packet churn back into every observer.
         if !isSyncing { isSyncing = true }
-        armSyncTimeout()
+        // JRing owns its per-packet watchdog and absolute step deadline. A separate
+        // 20-second UI timer could expire mid-transfer and provoke a competing sync.
+        if client.activeDeviceType != .jring { armSyncTimeout() }
     }
 
     private func endSync() {

@@ -13,6 +13,10 @@ final class JringSyncEngineTests: XCTestCase {
         var deviceIdentifier: String? { "test-ring" }
         func enqueue(_ command: Data) { sent.append(command) }
         func emit(_ event: RingDecodedEvent) { emitted.append(event) }
+        var commitSucceeds = true
+        func commitDeliveredHistory(_ completion: @escaping @MainActor (Bool) -> Void) {
+            completion(commitSucceeds)
+        }
         var opcodes: [UInt8] { sent.compactMap(\.first) }
         func frame(opcode: UInt8) -> [UInt8]? { sent.first { $0.first == opcode }.map { [UInt8]($0) } }
         /// `[opcode, day]` of every history request, in send order.
@@ -84,7 +88,7 @@ final class JringSyncEngineTests: XCTestCase {
             0x10,   // activity history — the 16 follows once this day's 10 transfer ends
         ])
         // Never synced here → the vendor's maximum look-back, 6 days.
-        XCTAssertEqual(writer.historyRequests, [[0x10, 6]])
+        XCTAssertEqual(writer.historyRequests, [[0x10, 0]])
     }
 
     // MARK: - Per-day history loop
@@ -103,14 +107,14 @@ final class JringSyncEngineTests: XCTestCase {
     func testStartupStartsAtDaysSinceLastFinishedSync() {
         let (engine, writer) = makeEngine(lastSync: daysAgo(2))
         engine.runStartup()
-        XCTAssertEqual(writer.historyRequests, [[0x10, 2]])
+        XCTAssertEqual(writer.historyRequests, [[0x10, 0]])
     }
 
     /// The look-back is capped at 6, like the vendor's.
     func testLookBackIsCappedAtSixDays() {
         let (engine, writer) = makeEngine(lastSync: daysAgo(30))
         engine.runStartup()
-        XCTAssertEqual(writer.historyRequests, [[0x10, 6]])
+        XCTAssertEqual(writer.historyRequests, [[0x10, 0]])
     }
 
     /// `0x90` ends the steps step → `16` of the same day; `16 FF` → the next-newer day's `10`.
@@ -118,9 +122,9 @@ final class JringSyncEngineTests: XCTestCase {
         let (engine, writer) = makeEngine(lastSync: daysAgo(2))
         engine.runStartup()
         engine.handle(.jringHistoryFrame(.activityFailed))
-        XCTAssertEqual(writer.historyRequests, [[0x10, 2], [0x16, 2]])
+        XCTAssertEqual(writer.historyRequests, [[0x10, 0], [0x16, 0]])
         engine.handle(.jringHistoryFrame(.measurementEnd))
-        XCTAssertEqual(writer.historyRequests, [[0x10, 2], [0x16, 2], [0x10, 1]])
+        XCTAssertEqual(writer.historyRequests, [[0x10, 0], [0x16, 0], [0x10, 1]])
     }
 
     /// `0x10`/`0x11` packets have no terminator: 2 s (here 50 ms) without one ends the step.
@@ -129,9 +133,9 @@ final class JringSyncEngineTests: XCTestCase {
         engine.runStartup()
         engine.handle(.jringHistoryFrame(.activity))
         engine.handle(.jringHistoryFrame(.activity))
-        XCTAssertEqual(writer.historyRequests, [[0x10, 1]], "still inside the quiet window")
+        XCTAssertEqual(writer.historyRequests, [[0x10, 0]], "still inside the quiet window")
         try await Task.sleep(nanoseconds: 300_000_000)
-        XCTAssertEqual(writer.historyRequests, [[0x10, 1], [0x16, 1]])
+        XCTAssertEqual(writer.historyRequests, [[0x10, 0], [0x16, 0]])
     }
 
     /// The vendor's other `16` terminator: the last segment's last `A0` block (`bad.java:3881`).
@@ -147,7 +151,7 @@ final class JringSyncEngineTests: XCTestCase {
         engine.handle(.jringHistoryFrame(.measurementBlock(index: 0)))
         XCTAssertEqual(writer.historyRequests.count, 2)
         engine.handle(.jringHistoryFrame(.measurementBlock(index: 1)))
-        XCTAssertEqual(writer.historyRequests, [[0x10, 1], [0x16, 1], [0x10, 0]])
+        XCTAssertEqual(writer.historyRequests, [[0x10, 0], [0x16, 0], [0x10, 1]])
         // A trailing FF from the finished day must not skip today's steps.
         engine.handle(.jringHistoryFrame(.measurementEnd))
         XCTAssertEqual(writer.historyRequests.count, 3)
@@ -205,7 +209,7 @@ final class JringSyncEngineTests: XCTestCase {
         finishDay(engine)
         XCTAssertEqual(writer.doneCount, 0)
         finishDay(engine)
-        XCTAssertEqual(writer.historyRequests, [[0x10, 1], [0x16, 1], [0x10, 0], [0x16, 0]])
+        XCTAssertEqual(writer.historyRequests, [[0x10, 0], [0x16, 0], [0x10, 1], [0x16, 1]])
         XCTAssertEqual(writer.doneCount, 1)
         XCTAssertEqual(defaults.object(forKey: Self.lastSyncKey) as? Date, now)
 
@@ -214,9 +218,11 @@ final class JringSyncEngineTests: XCTestCase {
         XCTAssertEqual(writer.doneCount, 1)
         XCTAssertEqual(writer.historyRequests.count, 4)
 
-        // The next connect starts from today.
+        // A reconnect within the cooldown must not immediately repeat the same day.
         let (next, nextWriter) = makeEngine(now: now)
         next.runStartup()
+        XCTAssertTrue(nextWriter.historyRequests.isEmpty)
+        next.syncHistoryManually()
         XCTAssertEqual(nextWriter.historyRequests, [[0x10, 0]])
     }
 
@@ -242,13 +248,13 @@ final class JringSyncEngineTests: XCTestCase {
         try await Task.sleep(nanoseconds: 300_000_000)
         engine.handle(.jringHistoryFrame(.activityFailed))
         engine.handle(.jringHistoryFrame(.measurementEnd))
-        XCTAssertEqual(writer.historyRequests, [[0x10, 1]])
+        XCTAssertEqual(writer.historyRequests, [[0x10, 0]])
         XCTAssertEqual(writer.doneCount, 0)
 
         // The next link starts a fresh pass.
         engine.connectionDidStart()
         engine.runStartup()
-        XCTAssertEqual(writer.historyRequests, [[0x10, 1], [0x10, 1]])
+        XCTAssertEqual(writer.historyRequests, [[0x10, 0], [0x10, 1]])
     }
 
     /// A full 7-day pass walks 6 → 0 and never writes an `0x0E` frame (`0E 12 34 12 34 …` is the
@@ -261,7 +267,7 @@ final class JringSyncEngineTests: XCTestCase {
         engine.handle(.jringHistoryFrame(.measurementEnd))
         engine.unbind()
         var expected: [[UInt8]] = []
-        for day in stride(from: UInt8(6), through: 0, by: -1) {
+        for day in UInt8(0)...6 {
             expected.append([0x10, day])
             expected.append([0x16, day])
         }
@@ -288,7 +294,7 @@ final class JringSyncEngineTests: XCTestCase {
         let (engine, writer) = makeEngine(lastSync: daysAgo(1))
         engine.syncHistory()
         engine.syncHistory()
-        XCTAssertEqual(writer.historyRequests, [[0x10, 1]])
+        XCTAssertEqual(writer.historyRequests, [[0x10, 0]])
         XCTAssertEqual(writer.opcodes, [0x10])
     }
 
@@ -303,12 +309,39 @@ final class JringSyncEngineTests: XCTestCase {
         XCTAssertEqual(defaults.object(forKey: Self.lastSyncKey) as? Date, last)
     }
 
+    func testPartialOlderDayDoesNotTriggerWeekReplay() {
+        let date = Calendar.current.startOfDay(for: Date()).addingTimeInterval(12 * 3600)
+        let (engine, writer) = makeEngine(lastSync: daysAgo(2, from: date), now: date)
+        engine.runStartup()
+        finishDay(engine)
+        engine.handle(.jringHistoryFrame(.activityFailed))
+        engine.handle(.jringHistoryFrame(.measurementFailed))
+        finishDay(engine)
+        XCTAssertEqual(writer.count(stage: "jring recent done"), 1)
+        let (next, nextWriter) = makeEngine(now: date.addingTimeInterval(31 * 60))
+        next.syncHistory()
+        finishDay(next)
+        XCTAssertEqual(nextWriter.historyRequests, [[0x10, 0], [0x16, 0]])
+        next.syncHistoryManually()
+        finishDay(next)
+        XCTAssertEqual(Array(nextWriter.historyRequests.suffix(3)), [[0x10, 0], [0x16, 0], [0x10, 1]])
+    }
+
+    func testFailedSaveDoesNotCertifyDay() {
+        let (engine, writer) = makeEngine(lastSync: daysAgo(0))
+        writer.commitSucceeds = false
+        engine.runStartup()
+        finishDay(engine)
+        XCTAssertEqual(writer.doneCount, 0)
+        XCTAssertEqual(writer.count(stage: "partial"), 1)
+    }
+
     /// During a full pass the backfill would interleave a second `16`; the pass covers today anyway.
     func testVitalsHistoryIsSkippedDuringFullPass() {
         let (engine, writer) = makeEngine(lastSync: daysAgo(1))
         engine.runStartup()
         engine.syncVitalsHistory()
-        XCTAssertEqual(writer.historyRequests, [[0x10, 1]])
+        XCTAssertEqual(writer.historyRequests, [[0x10, 0]])
     }
 
     /// Forget clears the ring's sync point, so pairing it again re-reads the full week.
